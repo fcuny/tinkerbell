@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"runtime"
 	"sync"
@@ -126,11 +127,22 @@ func (s *DHCPv6) Serve(ctx context.Context) error {
 		return nil
 
 	case err := <-errCh:
+		// Read before cancel, which makes ctx.Err non-nil.
+		shuttingDown := ctx.Err() != nil
 		cancel()
-		if errors.Is(err, net.ErrClosed) {
+		if !errors.Is(err, net.ErrClosed) {
+			return err
+		}
+		// A closed socket is a clean exit only during shutdown. A nil return
+		// otherwise leaves the process running without DHCPv6.
+		if shuttingDown {
 			return nil
 		}
-		return err
+		// err already names the local address.
+		if s.ifname != "" {
+			return fmt.Errorf("dhcpv6 socket on interface %s closed while serving: %w", s.ifname, err)
+		}
+		return fmt.Errorf("dhcpv6 socket closed while serving: %w", err)
 	}
 }
 
@@ -189,7 +201,8 @@ func (s *DHCPv6) handle(ctx context.Context, job handlerJob) {
 	job.handler.Handle(handlerCtx, job.conn, job.peer, job.msg)
 }
 
-// Close sends a termination request to the server and closes the UDP listener.
+// Close closes the UDP listener. It must not be called while Serve runs: cancel
+// Serve's context to stop the server.
 func (s *DHCPv6) Close() error {
 	if s.server == nil {
 		return nil
